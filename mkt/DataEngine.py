@@ -49,12 +49,38 @@ def get_symbol(symbol, country_code="CA"):
     return f"{symbol}.{stk_exchange_map.get(symbol, country_code_map.get(country_code, ""))}"
 
 
-def download_financial_data(symbol, start=start_date, end=end_date, country_code="CA", use_original_symbol=True):
+# def download_financial_data(symbol, start=start_date, end=end_date, country_code="CA", use_original_symbol=True):
+#     if not use_original_symbol: symbol = get_symbol(symbol, country_code)
+#     print(symbol)
+#     data = yf.download(symbol, start=start, end=end)
+#     print(data)
+#     print(type(data))
+#     return data[["Close"]], symbol
+
+
+# updated function to latest yfinance dataframe
+def download_financial_data(symbol: str, start=start_date, end=end_date, country_code: str = "CA", use_original_symbol: bool = True, auto_adjust: bool = True):
     if not use_original_symbol: symbol = get_symbol(symbol, country_code)
+
     print(symbol)
-    data = yf.download(symbol, start=start, end=end)
+    data = yf.download(symbol, start=start, end=end, multi_level_index=False, auto_adjust=auto_adjust, progress=False)
     # print(data)
+    # print(type(data))
     return data[["Close"]], symbol
+
+
+
+# new function to allow bulk download of symbols as is, and dictionarify the result
+def download_financial_data_bulk(symbols: list) -> dict:
+    if not symbols: return {}
+    
+    try:
+        df = yf.download(symbols, period='1d', interval='1d', threads=False, progress=False)
+        latest = df['Close'].iloc[-1].dropna().to_dict()
+        return latest
+    except Exception as e:
+        print(f"Something went wrong in the bulk download request of {symbols} > {e}")
+        return {}
 
 
 def convert_to_date(dt: datetime):
@@ -74,6 +100,8 @@ def generate_proto_Value(date: str, price: float):
     value = MarketData.Value()
     date_object = datetime.strptime(date, '%Y-%m-%d')
     value.date = int(date_object.strftime('%Y%m%d'))
+    #print(f"Price data: {price}")
+    #print(f"Price data: {type(price)}")
     value.price = price
     return value
 
@@ -100,6 +128,12 @@ def generate_proto_Instrument(portfolio, imnt: Instrument, direction: str):
     imnt_proto.accountType = MarketData.AccountType.Value(imnt.account)
     imnt_proto.direction = MarketData.Direction.Value(direction)
     portfolio.instruments.append(imnt_proto)
+
+
+@app.route('/test-bulk', methods=['GET'])
+def testBulk():
+    symbols = ['CCO.TO', 'CP.TO', 'CM.TO', 'ENB.TO', 'FTS.TO', 'VFV.TO', 'XEQT.TO', 'BNS.TO', 'VDY.TO']
+    return download_financial_data_bulk(symbols)
 
 
 @app.route('/ping', methods=['GET'])
@@ -182,6 +216,28 @@ def get_ticker_dividend_without_country(symbol) -> str:
     return str(yf.Ticker(symbol).info.get('dividendYield', '0.0'))
 
 
+@app.route('/mkt/tickers/live', methods=['POST'])
+def get_current_data():
+    # http://localhost:8083/mkt/tickers/live
+    simple_imnt_val_data = MarketData.SimpleImntValueData()
+
+    try:
+        simple_imnt_val_data.ParseFromString(request.get_data())
+    except DecodeError:
+        return jsonify({"error": "Invalid protobuf payload"}), 400
+
+    try:
+        imnts = []
+        imnts.extend(simple_imnt_val_data.imnts)
+        imnt_val_dict = download_financial_data_bulk(imnts)
+        for k,v in imnt_val_dict.items():
+            simple_imnt_val_data.imntValMap[k] = v
+
+        return simple_imnt_val_data.SerializeToString(), 200, {'Content-Type': 'application/x-protobuf'}
+    except Exception:
+        print("Failed to get bulk data")
+    return simple_imnt_val_data.SerializeToString(), 500, {'Content-Type': 'application/x-protobuf'}
+
 # @app.route('/proto/mkt/<country_code>/ticker/sector/<symbol>', methods=['GET'])
 # def get_ticker_sector_proto(country_code, symbol):
 #     # http://localhost:8083/proto/mkt/CA/ticker/sector/CCO
@@ -211,7 +267,7 @@ def get_mkt_data():
         symbol = symbol[:symbol.rindex('.')]
     data, actual_symbol = download_financial_data(symbol, start, end, country_code,
                                                   use_original_symbol=use_original_symbol)
-    values = [{"date": convert_to_date(index), "price": row['Close']} for index, row in data.iterrows()]
+    values = [{"date": convert_to_date(index), "price": float(price)} for index, price in data['Close'].dropna().items()]
     return {
         "symbol": actual_symbol,
         "name": get_ticker_name(country_code, symbol) if not use_original_symbol else
@@ -248,8 +304,8 @@ def get_mkt_data_proto():
                                    get_ticker_sector_without_country(symbol),
                                    type=get_ticker_type(country_code, symbol) if not use_original_symbol else
                                    get_ticker_type_without_country(symbol))
-    for index, row in data.iterrows(): ticker.data.append(
-        generate_proto_Value(convert_to_date(index), row['Close']))
+    for index, price in data['Close'].dropna().items(): ticker.data.append(
+        generate_proto_Value(convert_to_date(index), price))
     print(ticker)
 
     return ticker.SerializeToString(), 200, {'Content-Type': 'application/x-protobuf'}
